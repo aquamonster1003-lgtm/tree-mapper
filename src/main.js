@@ -6,7 +6,8 @@ import {
   listAreas, saveArea, deleteArea,
   listAllGroups, getSetting, setSetting, removeSetting,
   exportAll, exportLocalAll, replaceAll, isCloud, isConflict, uploadLocalToCloud,
-  loadSharedSettings, addSpecies, addGroup, uploadSharedSettings
+  loadSharedSettings, addSpecies, addGroup, uploadSharedSettings,
+  listMemberNames, setMyDisplayName, listRecentUpdates
 } from './repository.js';
 import { checkAccess, bindAuthUi } from './auth.js';
 
@@ -644,6 +645,108 @@ ui.resetMapBtn.addEventListener('click', async () => {
 // --- Settings & Data Management (Export/Import) ---
 function openSettings() {
   ui.settingsModal.classList.remove('hidden');
+  if (isCloud) {
+    const status = document.getElementById('display-name-status');
+    if (status) { status.className = ''; status.textContent = ''; }
+    loadProfileAndRecent();
+  }
+}
+
+// --- 表示名と最近の更新 (クラウド版の設定画面) ---
+const pad2 = (n) => String(n).padStart(2, '0');
+const formatTime = (at) => { const d = new Date(at); return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const ACTION_TEXT = { added: '追加', edited: '変更', deleted: '削除' };
+
+function speciesLabelOf(value) {
+  const builtin = BUILTIN_SPECIES.find(s => s.value === value);
+  return builtin ? builtin.label : value;
+}
+
+// 「ピン『ケヤキ1』を変更」のような、1 件分の説明。ユーザーが入力した文字は、textContent で入れる (HTML として解釈しない)
+function describeUpdate(ev) {
+  const act = ACTION_TEXT[ev.action] || '変更';
+  if (ev.kind === 'map') return `マップ「${ev.label}」を${act}`;
+  if (ev.kind === 'area') return `エリア「${ev.label || '名前なし'}」を${act}（${ev.mapName}）`;
+  return `ピン「${ev.label || speciesLabelOf(ev.species)}」を${act}（${ev.mapName}）`;
+}
+
+function renderRecentUpdates(events, nameByUser) {
+  const list = document.getElementById('recent-list');
+  list.replaceChildren();
+  if (!events.length) {
+    const li = document.createElement('li');
+    li.className = 'recent-empty';
+    li.textContent = 'まだ更新はありません。';
+    list.appendChild(li);
+    return;
+  }
+  for (const ev of events) {
+    const li = document.createElement('li');
+    li.className = 'recent-item';
+    const meta = document.createElement('span');
+    meta.className = 'recent-meta';
+    meta.textContent = `${formatTime(ev.at)}　${nameByUser.get(ev.by) || '不明なメンバー'}`;
+    const text = document.createElement('span');
+    text.textContent = describeUpdate(ev);
+    li.append(meta, text);
+    list.appendChild(li);
+  }
+}
+
+let profileLoadSeq = 0;
+async function loadProfileAndRecent() {
+  const seq = ++profileLoadSeq; // 開き直したときに、古い読み込みの結果で上書きしない
+  const input = document.getElementById('display-name-input');
+  const list = document.getElementById('recent-list');
+  list.replaceChildren();
+  const loading = document.createElement('li');
+  loading.className = 'recent-empty';
+  loading.textContent = '読み込み中...';
+  list.appendChild(loading);
+  try {
+    const [names, events] = await Promise.all([listMemberNames(), listRecentUpdates(5)]);
+    if (seq !== profileLoadSeq) return;
+    const nameByUser = new Map(names.map(n => [n.userId, n.isMe ? `${n.name} (あなた)` : n.name]));
+    const me = names.find(n => n.isMe);
+    if (me) {
+      if (document.activeElement !== input) input.value = me.isCustom ? me.name : '';
+      input.placeholder = me.isCustom ? '' : `未設定 (「${me.name}」と表示されます)`;
+    }
+    renderRecentUpdates(events, nameByUser);
+  } catch (err) {
+    console.warn('更新記録の読み込みに失敗しました', err);
+    if (seq !== profileLoadSeq) return;
+    list.replaceChildren();
+    const li = document.createElement('li');
+    li.className = 'recent-empty';
+    li.textContent = '読み込めませんでした。通信状況を確認して、設定を開き直してください。';
+    list.appendChild(li);
+  }
+}
+
+if (isCloud) {
+  document.getElementById('profile-section')?.classList.remove('hidden');
+  document.getElementById('recent-section')?.classList.remove('hidden');
+  document.getElementById('display-name-save')?.addEventListener('click', async () => {
+    const btn = document.getElementById('display-name-save');
+    const status = document.getElementById('display-name-status');
+    const input = document.getElementById('display-name-input');
+    btn.disabled = true;
+    status.className = '';
+    status.textContent = '保存中...';
+    try {
+      const saved = await setMyDisplayName(input.value);
+      input.value = saved;
+      status.textContent = saved ? '保存しました。' : '未設定に戻しました。';
+      await loadProfileAndRecent();
+    } catch (err) {
+      console.error(err);
+      status.className = 'error';
+      status.textContent = '保存できませんでした。通信状況を確認して、もう一度お試しください。';
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 
 ui.settingsBtn.addEventListener('click', openSettings);

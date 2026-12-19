@@ -67,6 +67,25 @@ insert into members (email) values ('あなたのGoogleアカウントのメー�
 
 今は不要です。そのときに、Google Cloud でログイン用の OAuth クライアントを作り、Supabase の **Authentication → Providers → Google** に設定します。
 
+## 追加の SQL を、すでに動いているプロジェクトに適用する
+
+`migrations/` には、最初の SQL (`20261112000000_init.sql`) のあとに追加した SQL があります。**日付の古い順に、まだ実行していないものだけ**を実行します。同じファイルを2回実行する必要はありません。
+
+### 2026-12-19: 表示名 (`20261219000000_display_names.sql`)
+
+「最近の更新」に、変更した人の名前を表示するための SQL です。`members` に名前の列を足し、名前の一覧と設定のための関数を2つ作ります。**アプリのこの機能を使う前に、1回だけ実行してください** (実行前のアプリは、これまでどおり動きます)。
+
+1. ダッシュボードの **SQL Editor** を開きます。
+2. `migrations/20261219000000_display_names.sql` の中身をすべて貼り付けて、**Run** を押します。
+3. `Success` と出れば完了です。既存のデータ・メンバーは変わりません。
+
+実行後の確認:
+
+1. **Table Editor** の `members` に、`display_name` という列が増えている。
+2. アプリの設定画面に「あなたの表示名」と「最近の更新」が出て、名前を保存できる。
+
+SQL を実行する前にアプリだけ更新した場合は、設定画面の「最近の更新」に「読み込めませんでした」と出ます (ほかの機能は問題ありません)。SQL を実行すれば直ります。
+
 ## 動作確認 (本番の Supabase に適用した後)
 
 `tests/schema.test.mjs` は、本物の Supabase ではなく、手元の Postgres (PGlite) と代用環境での検証です。適用後に、次も確認してください。
@@ -82,7 +101,8 @@ insert into members (email) values ('あなたのGoogleアカウントのメー�
 
 ```bash
 npm i --no-save @electric-sql/pglite
-node supabase/tests/schema.test.mjs
+node supabase/tests/schema.test.mjs   # migrations/ の全ファイルを、日付順に実行して検証します
+node supabase/tests/cloud-repository.test.mjs
 ```
 
 `ALL PASSED` と出れば、権限と制約は意図どおりです。
