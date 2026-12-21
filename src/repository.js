@@ -39,3 +39,8 @@ export const loadSharedSettings = cloud ? cloud.loadSharedSettings : null;
 export const addSpecies = cloud ? cloud.addSpecies : null;
 export const addGroup = cloud ? cloud.addGroup : null;
 export const uploadSharedSettings = cloud ? cloud.uploadSharedSettings : null;
+
+// メンバーの名前と、最近の更新。クラウド版のみ (端末内版は一人用なので無し)
+export const listMemberNames = cloud ? cloud.listMemberNames : null;
+export const setMyDisplayName = cloud ? cloud.setMyDisplayName : null;
+export const listRecentUpdates = cloud ? cloud.listRecentUpdates : null;

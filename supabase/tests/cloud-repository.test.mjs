@@ -14,10 +14,11 @@ function makeFake() {
   const files = { 'map-images': new Map(), 'pin-photos': new Map() };
   const log = { rpc: [], failUpload: new Set(), failUpsert: new Set(), failInsert: false };
   let clock = Date.parse('2026-11-19T00:00:00Z');
-  const now = () => new Date(clock += 1000).toISOString();
+  const now = () => new Date(clock += 10000).toISOString(); // 10 秒ずつ進む (「追加」と「編集」の見分けを、実際の時間差に近づける)
+  const auth = { me: 'u1', members: [{ id: 'u1', email: 'yama@example.com', display_name: null }, { id: 'u2', email: 'tanaka@example.com', display_name: '田中' }] };
 
   const builder = (table) => {
-    let op = 'select', payload, filters = [], orders = [], range, single = false, returning = false;
+    let op = 'select', payload, filters = [], orders = [], range, single = false, returning = false, max = null;
     const q = {
       select() { if (op !== 'select') returning = true; return q; }, // 書き込みのあとの select() = 更新後の行を返す
       upsert(p) { op = 'upsert'; payload = p; return q; },
@@ -26,7 +27,8 @@ function makeFake() {
       eq(c, v) { filters.push((r) => r[c] === v); return q; },
       is(c, v) { filters.push((r) => (r[c] ?? null) === v); return q; },
       in(c, vs) { filters.push((r) => vs.includes(r[c])); return q; },
-      order(c) { orders.push(c); return q; },
+      order(c, o) { orders.push([c, o && o.ascending === false]); return q; },
+      limit(n) { max = n; return q; },
       range(a, b) { range = [a, b]; return q; },
       maybeSingle() { single = true; return q; },
       then(res, rej) { return run().then(res, rej); }
@@ -44,13 +46,15 @@ function makeFake() {
       if (op === 'upsert') {
         if (log.failUpsert.has(payload.id)) return { data: null, error: { message: 'boom' } };
         const i = rows.findIndex((r) => r.id === payload.id);
-        if (i >= 0) rows[i] = { ...rows[i], ...payload, updated_at: now() };
-        else rows.push({ created_at: now(), updated_at: now(), deleted_at: null, photo_path: null, image_path: null, ...payload });
+        if (i >= 0) rows[i] = { ...rows[i], ...payload, updated_at: now(), updated_by: auth.me };
+        else { const t = now(); rows.push({ created_at: t, updated_at: t, deleted_at: null, photo_path: null, image_path: null, ...payload }); }
+        rows.find((r) => r.id === payload.id).updated_by = auth.me;
         return { data: returning ? [structuredClone(rows.find((r) => r.id === payload.id))] : null, error: null };
       }
       let sel = rows.filter((r) => filters.every((f) => f(r)));
-      if (op === 'update') { sel.forEach((r) => Object.assign(r, payload, { updated_at: now() })); return { data: returning ? sel.map((r) => structuredClone(r)) : null, error: null }; }
-      for (const c of [...orders].reverse()) sel = [...sel].sort((a, b) => (a[c] > b[c] ? 1 : a[c] < b[c] ? -1 : 0));
+      if (op === 'update') { sel.forEach((r) => Object.assign(r, payload, { updated_at: now(), updated_by: auth.me })); return { data: returning ? sel.map((r) => structuredClone(r)) : null, error: null }; }
+      for (const [c, desc] of [...orders].reverse()) sel = [...sel].sort((a, b) => (a[c] > b[c] ? 1 : a[c] < b[c] ? -1 : 0) * (desc ? -1 : 1));
+      if (max !== null) sel = sel.slice(0, max);
       if (range) sel = sel.slice(range[0], range[1] + 1);
       // 本物の API と同じく、行のコピーを返す (後の更新が取得済みの値に影響しない)
       sel = sel.map((r) => structuredClone(r));
@@ -63,7 +67,11 @@ function makeFake() {
     from: builder,
     rpc: async (name, args) => {
       log.rpc.push([name, args]);
+      if (name === 'list_member_names') return { data: auth.members.map((m) => ({ user_id: m.id, name: m.display_name ?? m.email.split('@')[0], is_me: m.id === auth.me, is_custom: m.display_name != null })), error: null };
+      if (name === 'set_my_display_name') { auth.members.find((m) => m.id === auth.me).display_name = args.p_name || null; return { data: null, error: null }; }
       const t = now();
+      tables.pins.concat(tables.areas).filter((r) => r.map_id === args.p_id && !r.deleted_at).forEach((r) => { r.updated_by = auth.me; });
+      tables.maps.filter((r) => r.id === args.p_id).forEach((r) => { r.updated_by = auth.me; });
       tables.pins.concat(tables.areas).filter((r) => r.map_id === args.p_id && !r.deleted_at).forEach((r) => { r.deleted_at = t; });
       tables.maps.filter((r) => r.id === args.p_id).forEach((r) => { r.deleted_at = t; });
       return { data: null, error: null };
@@ -79,7 +87,7 @@ function makeFake() {
       })
     }
   };
-  return { client, tables, files, log };
+  return { client, tables, files, log, auth };
 }
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -329,6 +337,83 @@ console.log('\n[他の人の変更を上書きしない (衝突検出)]');
   // 新規 (版なし) は、従来どおり保存できる
   await r.savePin({ id: 'pin_new', mapId: 'map_1', x: 9, y: 9, group: 'A', species: 'keyaki', label: '新規', photo: null });
   check('新規のピンは、版なしで保存できる', f.tables.pins.some((p) => p.id === 'pin_new'));
+}
+
+
+console.log('\n[メンバーの名前]');
+{
+  const f = makeFake(); const r = createCloudRepository(f.client);
+  let names = await r.listMemberNames();
+  check('名前の一覧が取れる (自分の行は isMe)', names.length === 2 && names.find((n) => n.userId === 'u1').isMe === true && names.find((n) => n.userId === 'u2').isMe === false, JSON.stringify(names));
+  check('未設定は @ より前、設定済みはその名前', names.find((n) => n.userId === 'u1').name === 'yama' && names.find((n) => n.userId === 'u2').name === '田中');
+  check('設定済みかどうかが分かる (田中だけ設定済み)', names.find((n) => n.userId === 'u2').isCustom === true && names.find((n) => n.userId === 'u1').isCustom === false);
+  check('一覧にメールアドレスは含まれない', !JSON.stringify(names).includes('@'));
+  const saved = await r.setMyDisplayName('　 山田 ');
+  check('名前の前後の空白 (全角含む) を取り除いて保存する', saved === '山田' && f.log.rpc.at(-1)[1].p_name === '山田');
+  names = await r.listMemberNames();
+  check('保存した名前が一覧に反映される', names.find((n) => n.isMe).name === '山田');
+  const before = f.log.rpc.length;
+  let err = null; try { await r.setMyDisplayName('あ'.repeat(21)); } catch (e) { err = e; }
+  check('21 文字は保存しない (通信もしない)', !!err && f.log.rpc.length === before);
+  check('20 文字ちょうどは保存できる', (await r.setMyDisplayName('あ'.repeat(20))).length === 20);
+  check('絵文字などの 2 単位の文字も、1 文字として数える', (await r.setMyDisplayName('😀'.repeat(20))) === '😀'.repeat(20));
+  check('空にすると未設定に戻る (空文字を送る)', (await r.setMyDisplayName('   ')) === '' && (await r.listMemberNames()).find((n) => n.isMe).name === 'yama');
+}
+
+console.log('\n[最近の更新]');
+{
+  const f = makeFake(); const r = createCloudRepository(f.client);
+  const pin = (id, label, mapId = 'map_1') => ({ id, mapId, x: 1, y: 2, group: 'A', species: 'keyaki', label, photo: null });
+  await r.saveMap({ id: 'map_1', name: '北エリア', image: PNG });
+  await r.savePin(pin('pin_1', '一本目'));
+  let ev = await r.listRecentUpdates();
+  check('新しく作ったものは「追加」。新しい順', ev.length === 2 && ev[0].kind === 'pin' && ev[0].action === 'added' && ev[1].kind === 'map' && ev[1].action === 'added', JSON.stringify(ev.map((e) => e.kind + ':' + e.action)));
+  check('ピンの中身・マップ名・更新者・日時が入る', ev[0].label === '一本目' && ev[0].species === 'keyaki' && ev[0].mapName === '北エリア' && ev[0].by === 'u1' && typeof ev[0].at === 'number');
+
+  f.auth.me = 'u2';
+  const got = (await r.listPins('map_1'))[0]; got.label = '一本目(直した)';
+  await r.savePin(got);
+  ev = await r.listRecentUpdates();
+  check('編集すると「編集」になり、更新者は直した人 (u2)', ev[0].action === 'edited' && ev[0].by === 'u2' && ev[0].label === '一本目(直した)');
+  check('同じピンは何度直しても 1 件だけ', ev.filter((e) => e.id === 'pin_1').length === 1);
+
+  await r.deletePin('pin_1');
+  ev = await r.listRecentUpdates();
+  check('削除したものは「削除」', ev[0].id === 'pin_1' && ev[0].action === 'deleted' && ev[0].by === 'u2');
+
+  // 6 件作って、直近 5 件だけ返す
+  f.auth.me = 'u1';
+  for (let i = 1; i <= 6; i++) await r.savePin(pin(`p${i}`, `木${i}`));
+  ev = await r.listRecentUpdates();
+  check('直近 5 件だけ返す (新しい順)', ev.length === 5 && ev.map((e) => e.id).join() === 'p6,p5,p4,p3,p2', ev.map((e) => e.id).join());
+  check('件数は引数で変えられる', (await r.listRecentUpdates(2)).length === 2);
+
+  // エリアも出る
+  await r.saveArea({ id: 'area_1', mapId: 'map_1', type: 'line', points: [{ x: 1, y: 1 }, { x: 2, y: 2 }], group: 'A', label: '生垣', color: '#22c55e' });
+  ev = await r.listRecentUpdates();
+  check('エリアも出る', ev[0].kind === 'area' && ev[0].label === '生垣' && ev[0].action === 'added');
+
+  // マップごと削除: 配下のピン・エリアの一斉削除は出さず、マップの削除だけ出す
+  await r.saveMap({ id: 'map_2', name: '南エリア', image: PNG });
+  await r.savePin(pin('q1', '南の木', 'map_2'));
+  await r.savePin(pin('q2', '南の木2', 'map_2'));
+  await r.deleteMap('map_2');
+  ev = await r.listRecentUpdates(10);
+  check('マップ削除は、マップの 1 件だけ出る (配下のピンの削除は出さない)', ev[0].kind === 'map' && ev[0].action === 'deleted' && !ev.some((e) => e.id === 'q1' || e.id === 'q2'), JSON.stringify(ev.slice(0, 3).map((e) => e.kind + ':' + e.id + ':' + e.action)));
+  check('削除したマップ以外のピンは、そのまま出る', ev.some((e) => e.id === 'p6'));
+
+  // 50 件より多いデータがあっても、マップ削除で減った分を埋める
+  const g = makeFake(); const rg = createCloudRepository(g.client);
+  await rg.saveMap({ id: 'm1', name: 'A', image: PNG });
+  await rg.savePin(pin('keep', '残る', 'm1'));
+  await rg.saveMap({ id: 'm2', name: 'B', image: PNG });
+  for (let i = 0; i < 10; i++) await rg.savePin(pin(`x${i}`, `x${i}`, 'm2'));
+  await rg.deleteMap('m2');
+  ev = await rg.listRecentUpdates(5);
+  check('削除したマップの大量のピンで、一覧が埋まらない', ev.some((e) => e.id === 'keep') && ev[0].kind === 'map', ev.map((e) => e.id).join());
+
+  // 何も無いとき
+  check('データが無ければ空', (await createCloudRepository(makeFake().client).listRecentUpdates()).length === 0);
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : failures + ' FAILED'}`);

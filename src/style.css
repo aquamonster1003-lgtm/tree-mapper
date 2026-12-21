@@ -658,3 +658,11 @@ h1.title { font-size: 2rem; margin-bottom: 0.5rem; font-weight: 700; color: #158
   font-size: 0.9rem; z-index: 9999; transition: opacity 0.2s, transform 0.2s; max-width: 90vw; text-align: center;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* 設定画面: 最近の更新 */
+.recent-list { list-style: none; margin: 0 0 0.5rem; padding: 0; }
+.recent-item { padding: 0.45rem 0; border-bottom: 1px solid rgba(0, 0, 0, 0.06); font-size: 0.85rem; line-height: 1.35; word-break: break-word; }
+.recent-item:last-child { border-bottom: none; }
+.recent-meta { display: block; font-size: 0.7rem; color: var(--text-secondary); }
+.recent-empty { font-size: 0.8rem; color: var(--text-secondary); }
+#display-name-status.error { color: #dc2626; }

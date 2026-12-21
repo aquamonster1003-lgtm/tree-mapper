@@ -252,6 +252,61 @@ export function createCloudRepository(sb, { toDataUrl = fetchAsDataUrl } = {}) {
     return result;
   }
 
+  // --- メンバーの名前 ---
+  // 名前は members.display_name (各自が自分の分だけ設定)。members は直接読めないので、RPC 経由。
+  // 戻り値: [{ userId, name, isMe, isCustom }]。未設定の人 (isCustom=false) は、メールの @ より前が name になる
+  async function listMemberNames() {
+    const rows = must(await sb.rpc('list_member_names')) || [];
+    return rows.map((r) => ({ userId: r.user_id, name: r.name, isMe: !!r.is_me, isCustom: !!r.is_custom }));
+  }
+
+  const NAME_MAX = 20;
+
+  // 自分の名前を設定する。空にすると未設定に戻る。戻り値は、保存した名前 (未設定なら '')
+  async function setMyDisplayName(name) {
+    const clean = String(name ?? '').replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+    if ([...clean].length > NAME_MAX) throw new Error(`名前は${NAME_MAX}文字までです`);
+    must(await sb.rpc('set_my_display_name', { p_name: clean }));
+    return clean;
+  }
+
+  // --- 最近の更新 ---
+  // ピン・エリア・マップの「いまの状態」(最後に変更した人・日時) から作る。変更ごとの履歴は持たないので、
+  // 同じものを何度も直した場合は、最新の 1 件だけになる。
+  //  - action: 'added' (作成と同時に保存された) / 'edited' / 'deleted'
+  //  - マップごと削除したときは、配下のピン・エリアも一斉に削除扱いになるが、1 件ずつは出さない (マップの削除だけ出す)
+  const ADD_WINDOW_MS = 2000; // 作成日時と更新日時の差がこれ以内なら「追加」とみなす
+  const RECENT_FETCH = 50;    // 絞り込みで減ることがあるので、表示件数より多めに取る
+
+  async function listRecentUpdates(limit = 5) {
+    const newest = (table, cols) => sb.from(table).select(cols).order('updated_at', { ascending: false }).limit(RECENT_FETCH);
+    const [maps, pins, areas] = await Promise.all([
+      fetchAll(() => sb.from('maps').select('id,name,created_at,updated_at,updated_by,deleted_at').order('id')),
+      newest('pins', 'id,map_id,group_name,species,label,created_at,updated_at,updated_by,deleted_at'),
+      newest('areas', 'id,map_id,type,group_name,label,created_at,updated_at,updated_by,deleted_at')
+    ]);
+    const mapById = new Map(maps.map((m) => [m.id, m]));
+    const action = (r) => (r.deleted_at ? 'deleted'
+      : (Date.parse(r.updated_at) - Date.parse(r.created_at) < ADD_WINDOW_MS ? 'added' : 'edited'));
+
+    const events = [];
+    for (const m of maps) {
+      events.push({ kind: 'map', action: action(m), id: m.id, label: m.name, mapId: m.id, mapName: m.name, at: ms(m.updated_at), by: m.updated_by });
+    }
+    for (const [kind, rows] of [['pin', must(pins) || []], ['area', must(areas) || []]]) {
+      for (const r of rows) {
+        const map = mapById.get(r.map_id);
+        if (!map || map.deleted_at) continue; // マップごと削除されたもの / マップが見つからないものは出さない
+        events.push({ kind, action: action(r), id: r.id, label: r.label || '', species: r.species, group: r.group_name,
+          mapId: r.map_id, mapName: map.name, at: ms(r.updated_at), by: r.updated_by });
+      }
+    }
+    // 新しい順。同時刻なら、マップ → ピン → エリアの順で、結果が毎回同じになるようにする
+    const order = { map: 0, pin: 1, area: 2 };
+    events.sort((a, b) => (b.at - a.at) || (order[a.kind] - order[b.kind]) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return events.slice(0, limit);
+  }
+
   // --- クラウドのデータを書き出す (バックアップ) ---
   // 端末内版の exportAll() と同じ形 (画像・写真は Data URL)。論理削除済みは含めない。
   // 画像が取れなかったものは、黙って欠けないよう、失敗として例外にする。
@@ -396,6 +451,7 @@ export function createCloudRepository(sb, { toDataUrl = fetchAsDataUrl } = {}) {
     listPins, savePin, deletePin,
     listAreas, saveArea, deleteArea,
     uploadLocalToCloud, exportAll,
-    loadSharedSettings, addSpecies, addGroup, uploadSharedSettings
+    loadSharedSettings, addSpecies, addGroup, uploadSharedSettings,
+    listMemberNames, setMyDisplayName, listRecentUpdates
   };
 }

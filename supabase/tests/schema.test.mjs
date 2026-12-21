@@ -6,11 +6,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// 使い方: npm i --no-save @electric-sql/pglite && node supabase/tests/schema.test.mjs [マイグレーションのパス]
-// 引数なしなら supabase/migrations の中で一番新しいファイルを検証する
+// 使い方: npm i --no-save @electric-sql/pglite && node supabase/tests/schema.test.mjs [マイグレーションのパス...]
+// 引数なしなら supabase/migrations の全ファイルを、ファイル名の順に実行して検証する (本番と同じ適用順)
 const migrationsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
-const latest = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort().pop();
-const migration = fs.readFileSync(process.argv[2] ?? path.join(migrationsDir, latest), 'utf8');
+const files = process.argv.length > 2
+  ? process.argv.slice(2)
+  : fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort().map(f => path.join(migrationsDir, f));
 const db = new PGlite();
 
 let failures = 0;
@@ -27,6 +28,7 @@ await db.exec(`
     $$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
   create function auth.uid() returns uuid language sql stable as
     $$ select nullif(auth.jwt() ->> 'sub', '')::uuid $$;
+  create table auth.users (id uuid primary key, email text);   -- 本物の Supabase では、ログインしたユーザーがここに入る
   grant usage on schema auth to anon, authenticated;
   grant execute on all functions in schema auth to anon, authenticated;
 
@@ -47,8 +49,8 @@ await db.exec(`
 
 // --- 本番と同じ手順で、マイグレーションを実行 ---
 try {
-  await db.exec(migration);
-  check('マイグレーションがエラーなく実行できる', true);
+  for (const f of files) await db.exec(fs.readFileSync(f, 'utf8'));
+  check(`マイグレーション ${files.length} 件がエラーなく実行できる`, true);
 } catch (e) {
   check('マイグレーションがエラーなく実行できる', false, e.message);
   process.exit(1);
@@ -135,6 +137,38 @@ const del = (await admin(() => db.query(`select
   (select count(*)::int from areas where deleted_at is not null) areas,
   (select count(*)::int from pins) total_pins`))).rows[0];
 check('マップ・全ピン・全エリアに deleted_at が付く (行は残る)', del.maps === 1 && del.pins === 2 && del.areas === 1 && del.total_pins === 2, JSON.stringify(del));
+
+console.log('\n[表示名: list_member_names / set_my_display_name]');
+const UID_SECOND = '33333333-3333-4333-8333-333333333333';
+await admin(() => db.query(`insert into members (email) values ('second@example.com')`));
+await admin(() => db.query(`insert into auth.users (id, email) values ($1, 'Member@Example.com'), ($2, 'second@example.com'), ($3, 'outsider@example.com')`, [UID_MEMBER, UID_SECOND, UID_OUTSIDER]));
+const names = async () => (await member(() => db.query(`select * from list_member_names() order by name`))).rows;
+let ns = await names();
+check('メンバー全員の名前が取れる (メンバーでないユーザーは含まれない)', ns.length === 2 && !ns.some(n => n.user_id === UID_OUTSIDER), JSON.stringify(ns));
+check('名前が未設定なら、メールの @ より前を使う', ns.find(n => n.user_id === UID_MEMBER).name === 'member' && ns.find(n => n.user_id === UID_SECOND).name === 'second');
+check('メールアドレスそのものは返さない', !JSON.stringify(ns).includes('@'));
+check('名前が未設定の間は is_custom が false', ns.every(n => n.is_custom === false));
+check('自分の行だけ is_me になる', ns.filter(n => n.is_me).map(n => n.user_id).join() === UID_MEMBER);
+check('メンバー外が呼んでも何も返らない', (await outsider(() => db.query(`select * from list_member_names()`))).rows.length === 0);
+check('匿名は list_member_names を呼べない', !!(await fails(anon(() => db.query(`select * from list_member_names()`)))));
+check('匿名は set_my_display_name を呼べない', !!(await fails(anon(() => db.query(`select set_my_display_name('x')`)))));
+
+await member(() => db.query(`select set_my_display_name('  山田　')`));
+ns = await names();
+check('名前を設定できる (前後の空白は全角も取り除く)', ns.find(n => n.user_id === UID_MEMBER).name === '山田');
+check('設定した人だけ is_custom が true', ns.find(n => n.user_id === UID_MEMBER).is_custom === true && ns.find(n => n.user_id === UID_SECOND).is_custom === false);
+check('自分の名前だけが変わり、ほかの人の名前は変わらない', ns.find(n => n.user_id === UID_SECOND).name === 'second');
+check('メンバー外は名前を設定できない (何も変わらない)', /not a member/.test(await fails(outsider(() => db.query(`select set_my_display_name('hacker')`))) || '')
+  && (await admin(() => db.query(`select count(*)::int c from members where display_name = 'hacker'`))).rows[0].c === 0);
+check('21 文字以上は設定できない', /too long/.test(await fails(member(() => db.query(`select set_my_display_name($1)`, ['あ'.repeat(21)]))) || ''));
+await member(() => db.query(`select set_my_display_name($1)`, ['あ'.repeat(20)]));
+check('20 文字ちょうどは設定できる', (await names()).find(n => n.is_me).name.length === 20);
+await member(() => db.query(`select set_my_display_name('   ')`));
+check('空白だけにすると、未設定に戻る', (await names()).find(n => n.is_me).name === 'member');
+check('メンバーは members の名前の列を直接読めない', !!(await fails(member(() => db.query(`select display_name from members`)))));
+check('メンバーは members を直接書き換えられない', !!(await fails(member(() => db.query(`update members set display_name = 'x'`)))));
+check('表の制約: 21 文字は直接も入らない', !!(await fails(admin(() => db.query(`update members set display_name = $1`, ['あ'.repeat(21)])))));
+check('表の制約: 空文字は入らない', !!(await fails(admin(() => db.query(`update members set display_name = ''`)))));
 
 console.log('\n[Realtime]');
 const pub = (await admin(() => db.query(`select tablename from pg_publication_tables where pubname='supabase_realtime' order by 1`))).rows.map(r => r.tablename);
